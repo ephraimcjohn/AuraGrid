@@ -306,14 +306,210 @@ def panel_card(key: str):
         return st.container(border=True)
 
 
-def post_action(endpoint: str, ok_message: str):
-    """Send control action to FastAPI safely with toast feedback."""
+def _init_demo_state():
+    if "demo_state" not in st.session_state:
+        st.session_state["demo_state"] = {
+            "mode": "AuraGrid",
+            "climate": "Warm-Humid",
+            "dr_event_active": False,
+            "fault_refrigerant_leak": False,
+            "cumulative_inr_used": 42.60,
+            "cumulative_inr_saved": 28.40,
+        }
+    return st.session_state["demo_state"]
+
+
+def build_demo_dashboard():
+    ds = _init_demo_state()
+    mode = ds["mode"]
+    climate = ds["climate"]
+    dr_on = ds["dr_event_active"]
+    leak_on = ds["fault_refrigerant_leak"]
+
+    tariff = 11.25 if dr_on else 8.50
+    climate_offset = {"Warm-Humid": 0.0, "Composite": 1.2, "Hot-Dry": 2.4}.get(climate, 0.0)
+    imac_bounds = {
+        "Warm-Humid": (24.5, 28.5, 29.5),
+        "Composite": (24.0, 28.0, 29.2),
+        "Hot-Dry": (24.5, 29.0, 30.0),
+    }.get(climate, (24.5, 28.5, 29.5))
+
+    hvac_mult = {"Normal": 1.00, "Traditional": 0.78, "AuraGrid": 0.58}[mode]
+    light_mult = {"Normal": 1.00, "Traditional": 0.80, "AuraGrid": 0.52}[mode]
+    if dr_on and mode == "AuraGrid":
+        hvac_mult *= 0.88
+        light_mult *= 0.90
+    cop_penalty = 1.45 if leak_on else 1.00
+
+    t_tick = time.time()
+    z1_h = int(58 + 24 * math.sin(t_tick * 0.45))
+    z2_h = int(28 + 18 * math.cos(t_tick * 0.35))
+    z3_h = int(8 + 6 * math.sin(t_tick * 0.25))
+
+    zones_base = [
+        ("Zone 1 — Lab Node (ESP32 Live)", 3, 25.8 + climate_offset, 54, 412, None, 2.2, 0.45),
+        ("Zone 2 — Open Office", 11, 26.4 + climate_offset, 51, None, 690, 4.8, 0.95),
+        ("Zone 3 — Conference Room", 4, 25.5 + climate_offset, 49, None, 620, 3.6, 0.70),
+        ("Zone 4 — Reception / Lobby", 2, 27.1 + climate_offset, 56, None, 540, 2.9, 0.65),
+    ]
+
+    zones = []
+    tot_hvac_norm = tot_light_norm = tot_hvac_act = tot_light_act = 0.0
+    for idx, (name, occ, temp_c, rh, mq_raw, co2_ppm, hn, ln) in enumerate(zones_base):
+        mult_z = cop_penalty if idx == 0 else 1.0
+        ha = round(hn * hvac_mult * mult_z, 2)
+        la = round(ln * light_mult, 2)
+        fan_pct = int(min(100, round(hvac_mult * (95 if idx == 0 else 88))))
+        led_pct = int(min(100, round(light_mult * 96)))
+        damper_pct = int(42 if mode == "AuraGrid" else (65 if mode == "Traditional" else 100))
+
+        tot_hvac_norm += hn
+        tot_light_norm += ln
+        tot_hvac_act += ha
+        tot_light_act += la
+
+        zones.append(
+            {
+                "name": name,
+                "connected": True,
+                "headcount": occ,
+                "temp_c": round(temp_c + (1.4 if leak_on and idx == 0 else 0.0), 1),
+                "humidity": rh,
+                "mq_raw": mq_raw,
+                "co2_ppm": co2_ppm,
+                "fan_pct": fan_pct,
+                "led_dim_pct": led_pct,
+                "damper_pct": damper_pct,
+                "tracked_zone": "Z1-DESK" if idx == 0 else "NONE",
+                "zone_heat": [z1_h, z2_h, z3_h] if idx == 0 else [0, 0, 0],
+                "hvac_norm_kw": hn,
+                "light_norm_kw": ln,
+                "hvac_active_kw": ha,
+                "light_active_kw": la,
+            }
+        )
+
+    base_kw = tot_hvac_norm + tot_light_norm
+
+    def fin_row(m_name, hm, lm):
+        kw = (tot_hvac_norm * hm * (cop_penalty if m_name == mode else 1.0)) + (tot_light_norm * lm)
+        cost_hr = kw * tariff
+        cost_day = cost_hr * 12
+        cost_mo = cost_day * 26
+        norm_day = base_kw * tariff * 12
+        norm_mo = norm_day * 26
+        saved_day = max(0.0, norm_day - cost_day)
+        saved_mo = max(0.0, norm_mo - cost_mo)
+        return {
+            "mode": m_name,
+            "power_kw": round(kw, 2),
+            "cost_inr_hr": round(cost_hr, 2),
+            "cost_inr_day": round(cost_day, 2),
+            "cost_inr_month": round(cost_mo, 2),
+            "saved_inr_day": round(saved_day, 2),
+            "saved_inr_month": round(saved_mo, 2),
+            "savings_pct": round((saved_day / norm_day) * 100, 1) if norm_day else 0.0,
+        }
+
+    finance_comparison = [
+        fin_row("Normal", 1.00, 1.00),
+        fin_row("Traditional", 0.78, 0.80),
+        fin_row("AuraGrid", 0.58 * (0.88 if dr_on else 1.0), 0.52 * (0.90 if dr_on else 1.0)),
+    ]
+
+    act_cost_hr = (tot_hvac_act + tot_light_act) * tariff
+    norm_cost_hr = base_kw * tariff
+    saved_hr = max(0.0, norm_cost_hr - act_cost_hr)
+
+    timeline = [f"+{m}m" for m in range(0, 65, 5)]
+    t0 = 25.8 + climate_offset
+    baseline_temp = [round(t0 + 2.8 * (1 - math.exp(-i / 5.0)), 2) for i in range(len(timeline))]
+    auragrid_temp = [round(t0 + (1.2 if not dr_on else 1.9) * (1 - math.exp(-i / 6.0)), 2) for i in range(len(timeline))]
+
+    alerts = []
+    if leak_on:
+        wasted_kwh = round((2.2 * 0.45) * 12, 1)
+        alerts.append(
+            {
+                "severity": "CRITICAL",
+                "zone": "Zone 1 — Lab Node",
+                "fault": "Refrigerant Leak / COP Drift (1.45× penalty)",
+                "action": "Inspect suction pressure & evaporator coil before peak tariff.",
+                "wasted_kwh_day": wasted_kwh,
+                "loss_inr_day": round(wasted_kwh * tariff, 2),
+            }
+        )
+    if dr_on:
+        alerts.append(
+            {
+                "severity": "WARNING",
+                "zone": "Building Gateway",
+                "fault": "OpenADR 2.0b Peak DR Event Active",
+                "action": "Automated 10–12% HVAC & LED micro-shedding engaged across zones.",
+                "wasted_kwh_day": 0.0,
+                "loss_inr_day": 0.0,
+            }
+        )
+
+    return {
+        "mode": mode,
+        "climate": climate,
+        "dr_event_active": dr_on,
+        "fault_refrigerant_leak": leak_on,
+        "tariff_inr": tariff,
+        "esp32_status": "live",
+        "esp32_last_seen_s": 1.2,
+        "summary": {
+            "hvac_reduction_pct": round((1 - tot_hvac_act / tot_hvac_norm) * 100, 1),
+            "light_reduction_pct": round((1 - tot_light_act / tot_light_norm) * 100, 1),
+            "active_cost_inr_hr": round(act_cost_hr, 2),
+            "active_saved_inr_day": round(saved_hr * 12, 2),
+            "cumulative_inr_used": ds["cumulative_inr_used"],
+            "cumulative_inr_saved": ds["cumulative_inr_saved"],
+        },
+        "finance_comparison": finance_comparison,
+        "zones": zones,
+        "forecast": {
+            "timeline": timeline,
+            "baseline_temp_c": baseline_temp,
+            "auragrid_temp_c": auragrid_temp,
+            "imac_lower": imac_bounds[0],
+            "imac_upper": imac_bounds[1],
+            "ashrae_upper": imac_bounds[2],
+        },
+        "alerts": alerts,
+    }
+
+
+def fetch_dashboard_data(timeout=2):
     try:
-        r = requests.post(f"{API_URL}{endpoint}", timeout=3)
+        r = requests.get(f"{API_URL}/api/dashboard", timeout=timeout)
+        r.raise_for_status()
+        return r.json(), False  # live backend
+    except Exception:
+        return build_demo_dashboard(), True  # Demo Mode fallback
+
+
+def post_action(endpoint: str, ok_message: str):
+    """Send control action to FastAPI; fall back to local Demo Mode state if offline."""
+    try:
+        r = requests.post(f"{API_URL}{endpoint}", timeout=2)
         r.raise_for_status()
         st.toast(ok_message, icon="✅")
     except Exception:
-        st.toast("Could not reach backend — check that Uvicorn is running.", icon="⚠️")
+        ds = _init_demo_state()
+        if endpoint.startswith("/api/control/mode/"):
+            ds["mode"] = endpoint.rsplit("/", 1)[-1]
+        elif endpoint.startswith("/api/control/climate/"):
+            ds["climate"] = endpoint.rsplit("/", 1)[-1]
+        elif endpoint.startswith("/api/control/dr_event/"):
+            ds["dr_event_active"] = endpoint.endswith("true")
+        elif endpoint.startswith("/api/control/fault/"):
+            ds["fault_refrigerant_leak"] = endpoint.endswith("true")
+        elif endpoint == "/api/control/reset_session":
+            ds["cumulative_inr_used"] = 0.0
+            ds["cumulative_inr_saved"] = 0.0
+        st.toast(f"{ok_message} (Demo Mode)", icon="ℹ️")
 
 
 def build_css(t: dict) -> str:
@@ -1582,48 +1778,36 @@ with st.sidebar:
     if st.button("↺ Reset Session Totals (₹)", use_container_width=True):
         post_action("/api/control/reset_session", "Session spend & savings reset to ₹0.00")
 
-    try:
-        sb_data = requests.get(f"{API_URL}/api/dashboard", timeout=2).json()
-        sb_mode = html.escape(str(sb_data["mode"]))
-        sb_dr = "ON" if sb_data["dr_event_active"] else "OFF"
-        sb_fault = "LEAK" if sb_data["fault_refrigerant_leak"] else "NONE"
-        sb_esp = sb_data.get("esp32_status", "waiting")
-        mode_bg, mode_ink = (
-            (p["mint_soft"], p["mint_ink"]) if sb_mode == "AuraGrid"
-            else ((p["peach_soft"], p["peach_ink"]) if sb_mode == "Traditional" else (p["rose_soft"], p["rose_ink"]))
-        )
-        dr_bg, dr_ink = (p["rose_soft"], p["rose_ink"]) if sb_data["dr_event_active"] else (p["mist_soft"], p["mist_ink"])
-        flt_bg, flt_ink = (p["peach_soft"], p["peach_ink"]) if sb_data["fault_refrigerant_leak"] else (p["mist_soft"], p["mist_ink"])
-        esp_bg, esp_ink = (p["sky_soft"], p["sky_ink"]) if sb_esp == "live" else (p["peach_soft"], p["peach_ink"])
-        esp_txt = "ESP32: LIVE" if sb_esp == "live" else ("ESP32: IDLE" if sb_esp == "stale" else "ESP32: WAIT")
-        sidebar_status.markdown(
-            _html(
-                f"""
-                <div class="ag-side-status">
-                  <div class="ag-side-kicker">Currently Active on Backend</div>
-                  <div class="ag-side-row">
-                    <span class="ag-pill" style="background:{mode_bg};color:{mode_ink};padding:4px 10px;font-size:0.70rem;box-shadow:none;border-color:transparent;">{sb_mode}</span>
-                    <span class="ag-pill" style="background:{esp_bg};color:{esp_ink};padding:4px 10px;font-size:0.70rem;box-shadow:none;border-color:transparent;">{esp_txt}</span>
-                    <span class="ag-pill" style="background:{dr_bg};color:{dr_ink};padding:4px 10px;font-size:0.70rem;box-shadow:none;border-color:transparent;">DR: {sb_dr}</span>
-                    <span class="ag-pill" style="background:{flt_bg};color:{flt_ink};padding:4px 10px;font-size:0.70rem;box-shadow:none;border-color:transparent;">Fault: {sb_fault}</span>
-                  </div>
-                </div>
-                """
-            ),
-            unsafe_allow_html=True,
-        )
-    except Exception:
-        sidebar_status.markdown(
-            _html(
-                f"""
-                <div class="ag-side-status" style="background:{theme['sb_offline_bg']};border-color:{p['rose_border']};">
-                  <div class="ag-side-kicker" style="color:{p['rose_ink']};">Backend Status</div>
-                  <div style="font-size:0.79rem;font-weight:600;color:{p['rose_ink']};">Offline — start Uvicorn on :8000</div>
-                </div>
-                """
-            ),
-            unsafe_allow_html=True,
-        )
+    sb_data, sb_demo = fetch_dashboard_data(timeout=1.5)
+    sb_mode = html.escape(str(sb_data["mode"]))
+    sb_dr = "ON" if sb_data["dr_event_active"] else "OFF"
+    sb_fault = "LEAK" if sb_data["fault_refrigerant_leak"] else "NONE"
+    sb_esp = sb_data.get("esp32_status", "waiting")
+    mode_bg, mode_ink = (
+        (p["mint_soft"], p["mint_ink"]) if sb_mode == "AuraGrid"
+        else ((p["peach_soft"], p["peach_ink"]) if sb_mode == "Traditional" else (p["rose_soft"], p["rose_ink"]))
+    )
+    dr_bg, dr_ink = (p["rose_soft"], p["rose_ink"]) if sb_data["dr_event_active"] else (p["mist_soft"], p["mist_ink"])
+    flt_bg, flt_ink = (p["peach_soft"], p["peach_ink"]) if sb_data["fault_refrigerant_leak"] else (p["mist_soft"], p["mist_ink"])
+    esp_bg, esp_ink = (p["lilac_soft"], p["lilac_ink"]) if sb_demo else ((p["sky_soft"], p["sky_ink"]) if sb_esp == "live" else (p["peach_soft"], p["peach_ink"]))
+    esp_txt = "DEMO MODE" if sb_demo else ("ESP32: LIVE" if sb_esp == "live" else ("ESP32: IDLE" if sb_esp == "stale" else "ESP32: WAIT"))
+    sb_kicker = "Demo Mode · Simulated Data" if sb_demo else "Currently Active on Backend"
+    sidebar_status.markdown(
+        _html(
+            f"""
+            <div class="ag-side-status">
+              <div class="ag-side-kicker">{sb_kicker}</div>
+              <div class="ag-side-row">
+                <span class="ag-pill" style="background:{mode_bg};color:{mode_ink};padding:4px 10px;font-size:0.70rem;box-shadow:none;border-color:transparent;">{sb_mode}</span>
+                <span class="ag-pill" style="background:{esp_bg};color:{esp_ink};padding:4px 10px;font-size:0.70rem;box-shadow:none;border-color:transparent;">{esp_txt}</span>
+                <span class="ag-pill" style="background:{dr_bg};color:{dr_ink};padding:4px 10px;font-size:0.70rem;box-shadow:none;border-color:transparent;">DR: {sb_dr}</span>
+                <span class="ag-pill" style="background:{flt_bg};color:{flt_ink};padding:4px 10px;font-size:0.70rem;box-shadow:none;border-color:transparent;">Fault: {sb_fault}</span>
+              </div>
+            </div>
+            """
+        ),
+        unsafe_allow_html=True,
+    )
 
 
 # Inject active theme CSS
@@ -1636,24 +1820,19 @@ def render_live_dashboard():
     is_dark_live, t = get_theme()
     pal = t["pastel"]
 
-    try:
-        data = requests.get(f"{API_URL}/api/dashboard", timeout=4).json()
-    except Exception:
+    data, is_demo = fetch_dashboard_data(timeout=2)
+    if is_demo:
         st.markdown(
             _html(
-                f"""
-                <div class="ag-alert" style="background:{t['alert_crit_bg']};border-color:{pal['rose_border']};">
-                  <div>
-                    <div class="ag-side-kicker" style="color:{pal['rose_ink']};">Connection Lost</div>
-                    <div class="ag-alert-title">FastAPI backend is unreachable on :8000</div>
-                    <div class="ag-alert-action">Run <code>uvicorn backend:app --host 0.0.0.0 --port 8000 --reload</code> inside <code>venv</code>.</div>
-                  </div>
+                """
+                <div class="ag-waiting-banner">
+                  <strong>Demo Mode (Cloud Preview):</strong> Local FastAPI backend on <code>:8000</code> is offline,
+                  so simulated telemetry is shown. All sidebar controls remain interactive.
                 </div>
                 """
             ),
             unsafe_allow_html=True,
         )
-        return
 
     summary = data["summary"]
     zones = data["zones"]
@@ -1680,7 +1859,10 @@ def render_live_dashboard():
         else ((pal["peach"], pal["peach_bar_line"]) if active_mode == "Traditional" else (pal["rose"], pal["rose_bar_line"]))
     )
 
-    if esp32_status == "live":
+    if is_demo:
+        esp_dot_bg = pal["lilac"]
+        esp_pill_txt = "Demo Mode · Simulated Telemetry"
+    elif esp32_status == "live":
         esp_dot_bg = pal["sky"]
         esp_pill_txt = "ESP32 Live · 2s Auto-Sync"
     elif esp32_status == "stale":
@@ -1864,7 +2046,9 @@ def render_live_dashboard():
         )
 
     # -------------------- Live Physical Hardware Node (Zone 1) --------------------
-    if esp32_status == "waiting":
+    if is_demo:
+        z1_sec_tag = f"Simulated ESP32 telemetry · {active_mode_esc}"
+    elif esp32_status == "waiting":
         z1_sec_tag = "Waiting for ESP32 · POST /api/esp32/telemetry"
     elif esp32_status == "stale":
         z1_sec_tag = f"Last ESP32 packet {int(z1_last_s)}s ago · {active_mode_esc}"
@@ -2047,7 +2231,7 @@ def render_live_dashboard():
                 st.plotly_chart(fig_t, use_container_width=True, key="thermal_chart", config={"displayModeBar": False})
 
     # -------------------- Bento Building Zone Cards --------------------
-    z1_sec_lbl = "01 live hardware" if esp32_status == "live" else ("01 esp32 idle" if esp32_status == "stale" else "01 waiting for esp32")
+    z1_sec_lbl = "01 demo mode" if is_demo else ("01 live hardware" if esp32_status == "live" else ("01 esp32 idle" if esp32_status == "stale" else "01 waiting for esp32"))
     st.markdown(
         _html(
             f"""
@@ -2060,7 +2244,7 @@ def render_live_dashboard():
         unsafe_allow_html=True,
     )
     zone_styles = [
-        (pal["sky_soft"], pal["sky_ink"], pal["sky_border"], "LIVE ESP32"),
+        (pal["sky_soft"], pal["sky_ink"], pal["sky_border"], "DEMO" if is_demo else "LIVE ESP32"),
         (pal["mint_soft"], pal["mint_ink"], pal["mint_border"], "SIMULATED"),
         (pal["rose_soft"], pal["rose_ink"], pal["rose_border"], "SIMULATED"),
         (pal["lilac_soft"], pal["lilac_ink"], pal["lilac_border"], "SIMULATED"),
